@@ -32,6 +32,21 @@ need() { # command:package ...
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${miss[@]}" >/dev/null || die "could not install ${miss[*]}. The backend needs Debian 12+ or Ubuntu 24.04+."
 }
 
+# Stops before anything is changed if another program owns the port.
+free_port() { # tcp|udp port "own programs, a|b"
+  local o
+  o=$(ss -H -lnp "--$1" "sport = :$2" | grep -vE "\"($3)\"" || true)
+  [ -z "$o" ] && return
+  o=$(sed -n 's/.*users:(("\([^"]*\)".*/\1/p' <<< "$o" | sort -u | paste -sd' ' -)
+  die "$1 port $2 is already used by ${o:-another program}. Nothing was changed.${4:+ $4}"
+}
+
+free_net() {
+  local o
+  o=$( (ip -4 -o addr; ip -4 route) | grep -v pingoo0 | grep -E '(^|[ /])10\.213\.' || true)
+  [ -z "$o" ] || die "this server already uses 10.213.x.x addresses, which Pingoo needs. Nothing was changed. Found: $o"
+}
+
 fetch() {
   DIR=$(mktemp -d); trap 'rm -rf "$DIR"' EXIT
   if [ -n "${PINGOO_PACKAGE:-}" ]; then
@@ -62,7 +77,10 @@ relay() {
   [[ $BACKEND =~ ^https?://[A-Za-z0-9.:-]+/?$ ]] || die "the backend address must look like https://api.example.com"
   [[ $SECRET =~ ^[0-9a-f]{64}$ ]] || die "the secret must be the 64 characters shown in the admin panel"
   [[ $PORT =~ ^[0-9]+$ ]] || die "bad port"
-  need nft:nftables ip:iproute2 ping:iputils-ping sysctl:procps
+  need ss:iproute2
+  free_port udp "$PORT" pingoo-relay "Choose another with --port, and set the same port in the admin panel."
+  free_net
+  need nft:nftables ping:iputils-ping sysctl:procps
   fetch
   (umask 077; printf 'PINGOO_BACKEND=%s\nPINGOO_RELAY_SECRET=%s\nPINGOO_LISTEN=0.0.0.0:%s\nPINGOO_TUN=pingoo0\n' "${BACKEND%/}" "$SECRET" "$PORT" > /etc/pingoo-relay.env)
   sh "$DIR/relay-install.sh"
@@ -91,6 +109,11 @@ server() {
   ask EMAIL "Your email, for the first administrator"
   [[ $DOMAIN =~ ^[A-Za-z0-9.-]+$ ]] || die "bad domain"
   [[ $EMAIL =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || die "bad email"
+  need ss:iproute2
+  free_port tcp 443 caddy "The backend needs it for https."
+  free_port tcp 18480 pingoo-server
+  free_port tcp 18481 pingoo-server
+  free_port tcp 5432 postgres
   need psql:postgresql caddy:caddy runuser:util-linux
   fetch
   id pingoo >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin pingoo
@@ -119,17 +142,29 @@ X
   # Only needed once, to create the account.
   sed -i '/^PINGOO_ADMIN_\(EMAIL\|PASSWORD\)=/d' /etc/pingoo-server.env
 
+  # Certificates come through port 443 only. Port 80 stays free, because
+  # panels such as x-ui need it to renew their own certificates.
   mkdir -p /etc/caddy/conf.d
-  printf '%s {\n\treverse_proxy 127.0.0.1:8080 {\n\t\theader_up X-Real-IP {remote_host}\n\t}\n}\n' "$DOMAIN" > /etc/caddy/conf.d/pingoo.caddy
-  grep -qF 'import conf.d/*.caddy' /etc/caddy/Caddyfile 2>/dev/null || printf '\nimport conf.d/*.caddy\n' >> /etc/caddy/Caddyfile
+  local tls=$'\ttls {\n\t\tissuer acme {\n\t\t\tdisable_http_challenge\n\t\t}\n\t}\n'
+  [ "$DOMAIN" = localhost ] && tls=''
+  printf '%s {\n%s\treverse_proxy 127.0.0.1:18480 {\n\t\theader_up X-Real-IP {remote_host}\n\t}\n}\n' "$DOMAIN" "$tls" > /etc/caddy/conf.d/pingoo.caddy
+  if ! grep -qF 'import conf.d/*.caddy' /etc/caddy/Caddyfile 2>/dev/null; then
+    local changed; changed=$(dpkg --verify caddy 2>/dev/null || true)
+    if [[ $changed == *Caddyfile* ]]; then
+      printf '\nimport conf.d/*.caddy\n' >> /etc/caddy/Caddyfile # yours: only add to it
+    else
+      printf '{\n\tauto_https disable_redirects\n}\n\nimport conf.d/*.caddy\n' > /etc/caddy/Caddyfile
+    fi
+  fi
+  caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile >/dev/null 2>&1 || die "Caddy does not accept /etc/caddy/Caddyfile"
   systemctl enable -q caddy
   systemctl restart caddy
-  open_port 80/tcp; open_port 443/tcp
+  open_port 443/tcp
 
   say "The Pingoo backend is running at https://$DOMAIN"
   echo "The admin panel is not on the internet. From your own PC, run:"
-  echo "    ssh -L 8081:127.0.0.1:8081 root@$DOMAIN"
-  echo "and open http://localhost:8081 in your browser."
+  echo "    ssh -L 18481:127.0.0.1:18481 root@$DOMAIN"
+  echo "and open http://localhost:18481 in your browser."
   if [ -n "$PASS" ]; then echo "    Email:    $EMAIL"; echo "    Password: $PASS   (shown only once, write it down)"; fi
 }
 
@@ -143,7 +178,7 @@ copy_server() {
 }
 
 wait_server() {
-  for _ in $(seq 40); do curl -fs -o /dev/null http://127.0.0.1:8081/ && return; sleep 0.5; done
+  for _ in $(seq 40); do curl -fs -o /dev/null http://127.0.0.1:18481/ && return; sleep 0.5; done
   journalctl -u pingoo-server -n 15 --no-pager; die "the backend did not start"
 }
 

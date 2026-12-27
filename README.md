@@ -24,7 +24,7 @@ It asks whether to install a **relay** (Ubuntu 22.04+, Debian 12+) or the **serv
 | Remove the relay | `... \| sudo bash -s -- uninstall relay` |
 | Remove the server (keeps the database) | `... \| sudo bash -s -- uninstall server` |
 
-Relays need UDP port 4500 open. The server needs TCP ports 80 and 443.
+Relays need UDP port 4500 open. The server needs TCP port 443. Pingoo can share a machine with other programs such as x-ui: the installer checks its ports first and stops, without changing anything, if one is taken.
 
 ## Third-party software
 
