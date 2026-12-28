@@ -1,5 +1,7 @@
 # Pingoo installers
 
+Pingoo is made by Amroodi.
+
 ## Windows (players)
 
 [**Download PingooSetup.exe**](https://github.com/amroodi/pingoo-install/releases/latest/download/PingooSetup.exe)
@@ -21,6 +23,7 @@ It asks whether to install a **relay** (Ubuntu 22.04+, Debian 12+) or the **serv
 | Task | Command ending |
 |---|---|
 | Update everything on this machine | `... \| sudo bash -s -- update` |
+| Set a new admin password | `... \| sudo bash -s -- admin-password` |
 | Remove the relay | `... \| sudo bash -s -- uninstall relay` |
 | Remove the server (keeps the database) | `... \| sudo bash -s -- uninstall server` |
 

@@ -8,6 +8,7 @@
 #   ... | sudo bash -s -- relay  --backend https://api.example.com --secret HEX [--port 4500]
 #   ... | sudo bash -s -- server --domain api.example.com --email you@example.com
 #   ... | sudo bash -s -- update
+#   ... | sudo bash -s -- admin-password   (sets a new one)
 #   ... | sudo bash -s -- uninstall relay|server
 set -euo pipefail
 
@@ -101,14 +102,14 @@ relay() {
 }
 
 server() {
-  local DOMAIN='' EMAIL='' PASS='' FRESH=0
+  local DOMAIN='' EMAIL='' PASS=''
   while [ $# -gt 0 ]; do
     case $1 in --domain) DOMAIN=${2:-}; shift 2 ;; --email) EMAIL=${2:-}; shift 2 ;; *) die "unknown option $1" ;; esac
   done
   ask DOMAIN "Domain for the backend (its DNS must point to this server)"
   ask EMAIL "Your email, for the first administrator"
   [[ $DOMAIN =~ ^[A-Za-z0-9.-]+$ ]] || die "bad domain"
-  [[ $EMAIL =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || die "bad email"
+  check_email "$EMAIL"
   need ss:iproute2
   free_port tcp 443 caddy "The backend needs it for https."
   free_port tcp 18480 pingoo-server
@@ -121,7 +122,7 @@ server() {
   for _ in $(seq 30); do runuser -u postgres -- psql -qc 'select 1' >/dev/null 2>&1 && break; sleep 1; done
   # The database only accepts this server's own "pingoo" user: no password to leak.
   runuser -u postgres -- psql -tAc "select 1 from pg_roles where rolname='pingoo'" | grep -q 1 || runuser -u postgres -- createuser pingoo
-  runuser -u postgres -- psql -tAc "select 1 from pg_database where datname='pingoo'" | grep -q 1 || { runuser -u postgres -- createdb -O pingoo pingoo; FRESH=1; }
+  runuser -u postgres -- psql -tAc "select 1 from pg_database where datname='pingoo'" | grep -q 1 || { runuser -u postgres -- createdb -O pingoo pingoo; }
 
   copy_server
   (umask 077; cat > /etc/pingoo-server.env <<X
@@ -131,16 +132,14 @@ PINGOO_TRUST_PROXY=1
 PINGOO_PUBLIC_URL=https://$DOMAIN
 X
   )
-  if [ $FRESH = 1 ]; then
-    PASS=$(head -c 200 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 20)
-    printf 'PINGOO_ADMIN_EMAIL=%s\nPINGOO_ADMIN_PASSWORD=%s\n' "$EMAIL" "$PASS" >> /etc/pingoo-server.env
-  fi
   systemctl daemon-reload
   systemctl enable -q pingoo-server
-  systemctl restart pingoo-server
-  wait_server
-  # Only needed once, to create the account.
-  sed -i '/^PINGOO_ADMIN_\(EMAIL\|PASSWORD\)=/d' /etc/pingoo-server.env
+  if [ -z "$(admin_email)" ]; then
+    new_password "$EMAIL" 0
+  else
+    systemctl restart pingoo-server
+    wait_server
+  fi
 
   # Certificates come through port 443 only. Port 80 stays free, because
   # panels such as x-ui need it to renew their own certificates.
@@ -165,8 +164,39 @@ X
   echo "The admin panel is not on the internet. From your own PC, run:"
   echo "    ssh -L 18481:127.0.0.1:18481 root@$DOMAIN"
   echo "and open http://localhost:18481 in your browser."
-  if [ -n "$PASS" ]; then echo "    Email:    $EMAIL"; echo "    Password: $PASS   (shown only once, write it down)"; fi
+  if [ -n "$PASS" ]; then
+    show_password "$EMAIL"
+  else
+    echo "    Email:    $(admin_email)"
+    echo "    Password: unchanged. If you lost it, run this again with: admin-password"
+  fi
 }
+
+admin_email() { runuser -u postgres -- psql -d pingoo -tAc 'select email from users where is_admin order by id limit 1' 2>/dev/null || true; }
+
+show_password() { echo "    Email:    $1"; echo "    Password: $PASS   (shown only once, write it down)"; }
+
+new_password() { # email, 1 to replace an existing password; sets PASS
+  PASS=$(head -c 200 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 20)
+  printf 'PINGOO_ADMIN_EMAIL=%s\nPINGOO_ADMIN_PASSWORD=%s\nPINGOO_ADMIN_RESET=%s\n' "$1" "$PASS" "$2" >> /etc/pingoo-server.env
+  systemctl restart pingoo-server
+  wait_server
+  # The backend needs these only once.
+  sed -i '/^PINGOO_ADMIN_\(EMAIL\|PASSWORD\|RESET\)=/d' /etc/pingoo-server.env
+  curl -fs -o /dev/null -H 'content-type: application/json' -d @- http://127.0.0.1:18481/api/login <<< "{\"email\":\"$1\",\"password\":\"$PASS\"}" \
+    || die "the new password was not accepted. Run this with: update, then try again"
+}
+
+admin_password() {
+  [ -f /etc/pingoo-server.env ] || die "the Pingoo backend is not installed on this server"
+  local EMAIL PASS=''; EMAIL=$(admin_email)
+  [ -n "$EMAIL" ] || { ask EMAIL "Your email, for the administrator"; check_email "$EMAIL"; }
+  new_password "$EMAIL" 1
+  say "New administrator password"
+  show_password "$EMAIL"
+}
+
+check_email() { [[ $1 =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "bad email"; }
 
 copy_server() {
   install -m 755 "$DIR/pingoo-server" /usr/local/bin/pingoo-server
@@ -212,10 +242,11 @@ main() {
   [ "$(id -u)" = 0 ] || die "run this as root (use sudo)"
   [ "$(uname -m)" = x86_64 ] || die "only x86-64 servers are supported"
   command -v systemctl >/dev/null || die "this server does not use systemd"
+  say "Pingoo, made by Amroodi"
   local WHAT=${1:-}
   [ $# -gt 0 ] && shift
   ask WHAT "Install what? (relay / server)"
-  case $WHAT in relay | server | update | uninstall) "$WHAT" "$@" ;; *) die "choose relay or server" ;; esac
+  case $WHAT in admin-password) admin_password ;; relay | server | update | uninstall) "$WHAT" "$@" ;; *) die "choose relay or server" ;; esac
 }
 
 # Last line on purpose: a half-downloaded script does nothing.
