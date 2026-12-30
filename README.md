@@ -24,8 +24,33 @@ It asks whether to install a **relay** (Ubuntu 22.04+, Debian 12+) or the **serv
 |---|---|
 | Update everything on this machine | `... \| sudo bash -s -- update` |
 | Set a new admin password | `... \| sudo bash -s -- admin-password` |
+| Open the admin panel on its own address | `... \| sudo bash -s -- panel --domain panel.example.com` |
+| Close it to the internet again | `... \| sudo bash -s -- panel --off` |
+| Show the state of a group of three | `... \| sudo bash -s -- cluster-status` |
 | Remove the relay | `... \| sudo bash -s -- uninstall relay` |
 | Remove the server (keeps the database) | `... \| sudo bash -s -- uninstall server` |
+
+### The admin panel on its own address
+
+Normally the panel only opens through SSH. With `panel --domain` it also gets an https address. Sign-ins there need your password and a 6-digit code from an authenticator app on your phone. Sign in once right after opening it, to scan the code. If you lose the phone, `admin-password` lets you scan again.
+
+### Staying online when a server goes down
+
+Three servers can share the accounts and the sign-in. Any one of them can then fail without customers being locked out.
+
+1. Rent two more servers with the same system as the first (for example Ubuntu 24.04), at different companies. They need a KVM kernel and must be reachable as root over SSH.
+2. Give each its own domain, for example `api2.example.com` and `api3.example.com`, pointing to it.
+3. On the first server, run the command ending in `cluster`. It asks for the two domains and each server's root password, and does the rest.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/amroodi/pingoo-install/main/install.sh | sudo bash -s -- cluster
+```
+
+The first server pauses for some seconds while its data moves. The old database is kept as `pingoo_before_group`. The three need TCP port 443 open to everyone, and UDP port 18484 open to each other. Every server also keeps a daily copy of the database for 14 days in `/var/lib/pingoo-backup`.
+
+Two of the three must be running. A relay can run on the same machines.
+
+### Ports
 
 Relays need UDP port 4500 open. The server needs TCP port 443. Pingoo can share a machine with other programs such as x-ui: the installer checks its ports first and stops, without changing anything, if one is taken.
 
