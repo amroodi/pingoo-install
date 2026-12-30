@@ -539,6 +539,9 @@ postgresql:
   bin_dir: /usr/lib/postgresql/$1/bin
   pgpass: /run/pingoo-db/pgpass
   use_unix_socket: true
+  # When the old copy cannot be repaired, take a fresh one from the main
+  # server, which has every confirmed account. Otherwise it would retry forever.
+  remove_data_directory_on_rewind_failure: true
   # Make a new copy at once, instead of at the next quiet checkpoint.
   basebackup: [{ checkpoint: fast }]
   parameters: { unix_socket_directories: /run/pingoo-db, password_encryption: scram-sha-256 }
@@ -619,7 +622,12 @@ etcd_ready() {
 }
 is_main() { curl -fs -m 3 http://10.214.0.1:18487/primary; }
 shared() { runuser -u postgres -- psql -h /run/pingoo-db -p 18488 -v ON_ERROR_STOP=1 "$@"; }
-all_copies() { [ "$(shared -tAc "select count(*) from pg_stat_replication where state = 'streaming'")" = 2 ]; }
+# Both copies run, and one is marked as having every account. Before that mark
+# nobody may take over, so losing the main server would stop everything.
+all_copies() {
+  [ "$(shared -tAc "select count(*) from pg_stat_replication where state = 'streaming'")" = 2 ] &&
+    runuser -u postgres -- patronictl -c $DBDIR/patroni.yml list -f json 2>/dev/null | grep -q '"Sync Standby"'
+}
 
 COUNTS="select (select count(*) from users), (select count(*) from subscriptions), (select count(*) from relays), (select count(*) from games)"
 
